@@ -5,7 +5,7 @@
 variable "aws_region" {
   type        = string
   description = "Región de AWS donde se alojarán el bucket S3 y la tabla DynamoDB"
-  default     = "us-east-1"
+  default     = "us-east-2"
 }
 
 variable "project_name" {
@@ -23,7 +23,7 @@ variable "environment" {
 variable "state_bucket_name" {
   type        = string
   description = "Nombre específico para el bucket S3 del estado remoto. Si se deja vacío, se generará uno aleatorio único con prefijo {project_name}-terraform-state-{random}."
-  default     = "infraestructura-calculadora-terraform-state"
+  default     = ""
 }
 
 variable "state_bucket_force_destroy" {
@@ -47,7 +47,7 @@ variable "create_oidc_provider" {
 variable "github_repository" {
   type        = string
   description = "Repositorio de GitHub autorizado para asumir el rol OIDC en formato 'organización_o_usuario/nombre_repo'."
-  default     = "DevOPS-Practicas/p07_1_asd_alb_codedeploy_terraform"
+  default     = "BriandaGarcia/p07_1_asd_alb_codedeploy_terraform"
 }
 
 variable "github_branch" {
@@ -62,10 +62,10 @@ variable "github_subject_claims" {
   default = [
 
 
-    "repo:DevOPS-Practicas@279809259/p07_1_asd_alb_codedeploy_terraform@1360985853:ref:refs/heads/main",
-    "repo:DevOPS-Practicas@279809259/p07_1_asd_alb_codedeploy_terraform@1360985853:ref:refs/heads/release/*",
-    "repo:DevOPS-Practicas@279809259/p07_1_asd_alb_codedeploy_terraform@1360985853:pull_request",
-    "repo:DevOPS-Practicas@279809259/p07_1_asd_alb_codedeploy_terraform@1360985853:merge"
+    "repo:BriandaGarcia/p07_1_asd_alb_codedeploy_terraform:ref:refs/heads/main",
+    "repo:BriandaGarcia/p07_1_asd_alb_codedeploy_terraform:ref:refs/heads/release/*",
+    "repo:BriandaGarcia/p07_1_asd_alb_codedeploy_terraform:pull_request",
+    "repo:BriandaGarcia/p07_1_asd_alb_codedeploy_terraform:merge"
   ]
 }
 
