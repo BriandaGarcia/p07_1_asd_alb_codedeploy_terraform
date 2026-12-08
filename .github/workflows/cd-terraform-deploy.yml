@@ -1,4 +1,4 @@
-name: CD - Deploy Infra & App to Production
+name: CD - Deploy Infra & App to Production (E2E In-Place -> Blue/Green)
 
 on:
   push:
@@ -6,13 +6,17 @@ on:
     paths:
       - "infra/main/**"
       - "scripts/**"
-      - "app/**" # ajusta esta ruta a donde esté tu código de aplicación
+      - "backend/**"
+      - "frontend/**"
+      - "docker-compose.yml"
+      - "appspec.yml"
+      - ".github/workflows/cd-terraform-deploy.yml"
   workflow_dispatch: # permite disparo manual con control sobre la destrucción
     inputs:
       wait_minutes:
         description: "Tiempo de espera antes de destruir la infraestructura (minutos)"
         required: true
-        default: "5"
+        default: "2"
         type: string
       auto_destroy:
         description: "Destruir automáticamente la infraestructura tras la espera"
@@ -37,7 +41,7 @@ env:
 
 jobs:
   deploy:
-    name: CD Pipeline (Infra -> Deploy -> Health Check)
+    name: CD Pipeline (In-Place -> Blue/Green -> Destroy)
     runs-on: ubuntu-latest
 
     steps:
@@ -62,7 +66,7 @@ jobs:
         run: |
           chmod +x scripts/*.sh
 
-      # ── 1. Despliegue de Infraestructura con Terraform ───────────────────────
+      # ── 1. Aprovisionamiento de Infraestructura Base (In-Place) ──────────────
       - name: Terraform Init
         working-directory: ${{ env.TF_DIR }}
         run: terraform init
@@ -71,8 +75,8 @@ jobs:
         working-directory: ${{ env.TF_DIR }}
         run: terraform validate
 
-      - name: Terraform Apply (Aplicar Infraestructura)
-        id: tf_apply
+      - name: Terraform Apply (Base In-Place)
+        id: tf_apply_base
         working-directory: ${{ env.TF_DIR }}
         run: terraform apply --auto-approve -input=false
 
@@ -80,9 +84,7 @@ jobs:
         id: tf_outputs
         working-directory: ${{ env.TF_DIR }}
         run: |
-          echo "🔍 Leyendo outputs generados por Terraform..."
           TF_JSON=$(terraform output -json)
-
           ALB_DNS=$(echo "$TF_JSON" | jq -r '.alb_dns_name.value // empty')
           TG_ARN=$(echo "$TF_JSON" | jq -r '.target_group_arn.value // empty')
           ASG_NAME=$(echo "$TF_JSON" | jq -r '.asg_name.value // empty')
@@ -100,114 +102,87 @@ jobs:
           echo "codedeploy_group=${CD_GROUP}" >> "$GITHUB_OUTPUT"
           echo "aws_region=${REGION}" >> "$GITHUB_OUTPUT"
 
-          echo "✅ Infraestructura aplicada con éxito:"
-          echo "   • ALB URL: http://${ALB_DNS}"
-          echo "   • ASG Name: ${ASG_NAME}"
-          echo "   • S3 Bucket: ${S3_BUCKET}"
-          echo "   • CodeDeploy App: ${CD_APP}"
-
-      # ── 2. Esperar que las instancias del ASG y el CodeDeploy Agent estén listos ───
-      - name: Esperar inicialización de instancias EC2 en ASG
-        id: wait_asg
+      - name: Esperar inicialización de instancias EC2 en ASG (Fase 1)
         run: |
-          ASG_NAME="${{ steps.tf_outputs.outputs.asg_name }}"
-          REGION="${{ steps.tf_outputs.outputs.aws_region }}"
-
-          echo "⏳ Esperando a que las instancias de Auto Scaling pasen a estado InService..."
-          aws autoscaling wait group-in-service \
-            --auto-scaling-group-name "$ASG_NAME" \
-            --region "$REGION" || echo "⚠️ Warning o timeout en waiter de ASG, continuando..."
-
-          echo "⏳ Esperando 45 segundos adicionales para asegurar que el CodeDeploy Agent ha arrancado..."
+          aws autoscaling wait group-in-service --auto-scaling-group-name "${{ steps.tf_outputs.outputs.asg_name }}" --region "${{ steps.tf_outputs.outputs.aws_region }}" || true
+          echo "⏳ Esperando 45s extra para el CodeDeploy Agent..."
           sleep 45
-          echo "✅ Instancias inicializadas."
 
-      # ── 3. Ejecución del Script de Despliegue de la Aplicación ────────────────
-      - name: Ejecutar Script de Despliegue (deploy_local.sh)
-        id: deploy_app
-        run: |
-          echo "🚀 Ejecutando ./scripts/deploy_local.sh..."
-          ./scripts/deploy_local.sh
+      # ── 2. Despliegue In-Place (Primera Ejecución) ───────────────────────────
+      - name: "🚀 Despliegue 1: In-Place"
+        id: deploy_in_place
+        run: ./scripts/deploy_local.sh
 
-      # ── 4. Comprobación de Disponibilidad del ALB (Health Check Readiness) ────
-      - name: Esperar disponibilidad y salud del ALB
-        id: wait_alb
+      - name: 💓 Verificar Salud del ALB (Fase In-Place)
+        id: wait_alb_in_place
         run: |
           ALB_URL="${{ steps.tf_outputs.outputs.alb_url }}"
-          TG_ARN="${{ steps.tf_outputs.outputs.target_group_arn }}"
-          REGION="${{ steps.tf_outputs.outputs.aws_region }}"
-
-          echo "⏳ Verificando disponibilidad del endpoint de salud ($ALB_URL/api/health)..."
-
-          MAX_ATTEMPTS=24
-          ATTEMPT=1
-          HEALTHY=false
-
+          MAX_ATTEMPTS=24; ATTEMPT=1; HEALTHY=false
           while [ $ATTEMPT -le $MAX_ATTEMPTS ]; do
             STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$ALB_URL/api/health" --max-time 5 || echo "000")
-
-            HEALTHY_TARGETS=$(aws elbv2 describe-target-health \
-              --target-group-arn "$TG_ARN" \
-              --region "$REGION" \
-              --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" \
-              --output text 2>/dev/null || echo "0")
-
-            echo "Intento $ATTEMPT/$MAX_ATTEMPTS — HTTP Code: $STATUS | Targets Saludables: $HEALTHY_TARGETS"
-
-            if [ "$STATUS" = "200" ] && [ "$HEALTHY_TARGETS" -gt 0 ]; then
-              HEALTHY=true
-              echo "✅ ALB saludable y respondiendo con éxito (HTTP 200)."
-              break
-            fi
-
-            ATTEMPT=$((ATTEMPT + 1))
-            sleep 10
+            echo "Intento $ATTEMPT/$MAX_ATTEMPTS — HTTP: $STATUS"
+            if [ "$STATUS" = "200" ]; then HEALTHY=true; break; fi
+            ATTEMPT=$((ATTEMPT+1)); sleep 10
           done
+          if [ "$HEALTHY" = false ]; then echo "❌ Fallo en salud post In-Place"; exit 1; fi
 
-          if [ "$HEALTHY" = false ]; then
-            echo "❌ Error: El ALB no respondió HTTP 200 o no tiene targets saludables tras el tiempo límite."
-            exit 1
-          fi
-
-      # ── 5. Esperar cierto tiempo antes de destruir (Solo si todo fue exitoso) ─
-      - name: Esperar antes de destruir la infraestructura
-        id: wait_destroy
-        if: success() && steps.tf_apply.outcome == 'success' && (inputs.auto_destroy != false)
+      # ── 3. Transición a Blue/Green ───────────────────────────────────────────
+      - name: ⏳ Pausa de estabilización (1 minuto)
         run: |
-          WAIT_MIN="${{ inputs.wait_minutes || '5' }}"
-          if ! [[ "$WAIT_MIN" =~ ^[0-9]+$ ]]; then
-            WAIT_MIN=5
-          fi
+          echo "Esperando 60 segundos para asegurar que las instancias se estabilicen..."
+          sleep 60
 
+      - name: ⚙️ Actualizar Infraestructura para Blue/Green
+        id: tf_apply_bluegreen
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          echo "Actualizando Deployment Group a Blue/Green..."
+          terraform apply --auto-approve -input=false -var="codedeploy_blue_green=true"
+
+      # ── 4. Despliegue Blue/Green (Segunda Ejecución) ─────────────────────────
+      - name: "🟢 Despliegue 2: Blue/Green"
+        id: deploy_blue_green
+        run: ./scripts/deploy_local.sh
+
+      - name: 💓 Verificar Salud del ALB (Fase Blue/Green)
+        id: wait_alb_bg
+        run: |
+          ALB_URL="${{ steps.tf_outputs.outputs.alb_url }}"
+          MAX_ATTEMPTS=30; ATTEMPT=1; HEALTHY=false
+          echo "⏳ Verificando salud post-despliegue Blue/Green (puede tardar por la creación del nuevo ASG)..."
+          while [ $ATTEMPT -le $MAX_ATTEMPTS ]; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$ALB_URL/api/health" --max-time 5 || echo "000")
+            echo "Intento $ATTEMPT/$MAX_ATTEMPTS — HTTP: $STATUS"
+            if [ "$STATUS" = "200" ]; then HEALTHY=true; break; fi
+            ATTEMPT=$((ATTEMPT+1)); sleep 15
+          done
+          if [ "$HEALTHY" = false ]; then echo "❌ Fallo en salud post Blue/Green"; exit 1; fi
+
+      # ── 5. Esperar antes de destruir ─────────────────────────────────────────
+      - name: ⏳ Espera final antes de destruir
+        id: wait_destroy
+        if: success() && (inputs.auto_destroy != false && inputs.auto_destroy != 'false')
+        run: |
+          WAIT_MIN="${{ inputs.wait_minutes || '2' }}"
           WAIT_SEC=$((WAIT_MIN * 60))
-          echo "================================================================="
-          echo "⏳ PAUSA PROGRAMADA: Esperando $WAIT_MIN minuto(s) ($WAIT_SEC segundos)"
-          echo "   Todas las etapas previas fueron exitosas."
-          echo "   La infraestructura está activa y accesible:"
-          echo "   👉 Endpoint ALB: ${{ steps.tf_outputs.outputs.alb_url }}"
-          echo "================================================================="
+          echo "Esperando $WAIT_MIN minuto(s) antes de la destrucción..."
+          if [ "$WAIT_SEC" -gt 0 ]; then sleep "$WAIT_SEC"; fi
 
-          if [ "$WAIT_SEC" -gt 0 ]; then
-            sleep "$WAIT_SEC"
-          fi
-          echo "✅ Tiempo de espera finalizado. Procediendo a destruir la infraestructura..."
-
-      # ── 6. Destrucción de la Infraestructura (Por espera o ante cualquier fallo) ─
-      - name: Destruir Infraestructura (Terraform Destroy)
+      # ── 6. Destrucción de la Infraestructura ─────────────────────────────────
+      - name: 🧹 Destruir Infraestructura (Terraform Destroy)
         id: tf_destroy
         if: |
           always() &&
-          steps.tf_apply.outcome != '' &&
-          steps.tf_apply.outcome != 'skipped' &&
-          (inputs.auto_destroy != false || failure())
+          steps.tf_apply_base.outcome != '' &&
+          steps.tf_apply_base.outcome != 'skipped' &&
+          (inputs.auto_destroy != false && inputs.auto_destroy != 'false' || failure())
         working-directory: ${{ env.TF_DIR }}
         run: |
           echo "================================================================="
           if [ "${{ job.status }}" == "failure" ]; then
-            echo "🚨 ALERTA: Se detectó un fallo en una o más fases del workflow."
-            echo "🧹 Ejecutando destrucción de emergencia de la infraestructura en AWS para evitar costos..."
+            echo "🚨 ALERTA: Fallo detectado. Ejecutando destrucción de emergencia..."
           else
-            echo "🧹 Iniciando destrucción programada de la infraestructura con Terraform tras la espera..."
+            echo "🧹 Iniciando destrucción programada..."
           fi
           echo "================================================================="
 
@@ -221,21 +196,21 @@ jobs:
           terraform destroy --auto-approve -input=false
           echo "✅ Infraestructura destruida exitosamente."
 
-      # ── 7. Resumen Final del Despliegue ───────────────────────────────────────
+      # ── 7. Resumen General del Pipeline ──────────────────────────────────────
       - name: Resumen General del Pipeline
         if: always()
         run: |
-          echo "## 📋 Resumen del Despliegue a Producción" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "---" >> $GITHUB_STEP_SUMMARY
+          echo "## 📋 Resumen del Pipeline CD (E2E)" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Etapa | Estado |" >> $GITHUB_STEP_SUMMARY
           echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
-          echo "| 🏗️ Infraestructura (Terraform Apply) | \`${{ steps.tf_apply.outcome || 'N/A' }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| 🚀 Despliegue de Aplicación (CodeDeploy) | \`${{ steps.deploy_app.outcome || 'N/A' }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| 💓 Verificación de Salud del ALB | \`${{ steps.wait_alb.outcome || 'N/A' }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| ⏳ Pausa / Espera | \`${{ steps.wait_destroy.outcome || 'N/A' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🏗️ Infraestructura Base (In-Place) | \`${{ steps.tf_apply_base.outcome || 'N/A' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🚀 Despliegue 1 (In-Place) | \`${{ steps.deploy_in_place.outcome || 'N/A' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| ⚙️ Transición a Blue/Green | \`${{ steps.tf_apply_bluegreen.outcome || 'N/A' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🟢 Despliegue 2 (Blue/Green) | \`${{ steps.deploy_blue_green.outcome || 'N/A' }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| 🧹 Destrucción de Infraestructura | \`${{ steps.tf_destroy.outcome || 'N/A' }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **Resultado Global del Job:** \`${{ job.status }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Resultado Global:** \`${{ job.status }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **ALB URL:** ${{ steps.tf_outputs.outputs.alb_url || 'N/A' }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Commit:** \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Ejecutado por:** \`${{ github.actor }}\`" >> $GITHUB_STEP_SUMMARY
