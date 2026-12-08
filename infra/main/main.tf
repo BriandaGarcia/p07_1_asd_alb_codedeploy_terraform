@@ -18,10 +18,11 @@ terraform {
 
   #Configuración para Backend remoto (S3 + lockfile) para trabajo colaborativo
   backend "s3" {
-    bucket       = "infraestructura-calculadora-terraform-state"
-    key          = "prod/terraform.tfstate"
-    region       = "us-east-1"
-    use_lockfile = true
+    bucket         = "calculadora-terraform-state-f769aeec"
+    key            = "main/terraform.tfstate"
+    region         = "us-east-2"
+    dynamodb_table = "calculadora-terraform-locks"
+    encrypt        = true
   }
 }
 
