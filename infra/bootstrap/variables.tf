@@ -62,10 +62,11 @@ variable "github_subject_claims" {
   default = [
 
 
-    "repo:BriandaGarcia/p07_1_asd_alb_codedeploy_terraform:ref:refs/heads/main",
-    "repo:BriandaGarcia/p07_1_asd_alb_codedeploy_terraform:ref:refs/heads/release/*",
-    "repo:BriandaGarcia/p07_1_asd_alb_codedeploy_terraform:pull_request",
-    "repo:BriandaGarcia/p07_1_asd_alb_codedeploy_terraform:merge"
+    "repo:BriandaGarcia@60753473/p07_1_asd_alb_codedeploy_terraform@1486765865:ref:refs/heads/main",
+    "repo:BriandaGarcia@60753473/p07_1_asd_alb_codedeploy_terraform@1486765865:ref:refs/heads/release/*",
+    "repo:BriandaGarcia@60753473/p07_1_asd_alb_codedeploy_terraform@1486765865:pull_request",
+    "repo:BriandaGarcia@60753473/p07_1_asd_alb_codedeploy_terraform@1486765865:merge",
+    "repo:BriandaGarcia@60753473/p07_1_asd_alb_codedeploy_terraform@1486765865:*"
   ]
 }
 
@@ -78,5 +79,5 @@ variable "role_name" {
 variable "attach_admin_policy" {
   type        = bool
   description = "Si es true, asocia adicionalmente la política AdministratorAccess al rol de GitHub Actions (útil si se requiere acceso completo en talleres)."
-  default     = false
+  default     = true
 }
